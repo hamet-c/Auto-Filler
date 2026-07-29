@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Applier - Application Autofill",
+  "version": "1.0.0",
+  "description": "Fill job and internship applications with your saved info in one keystroke.",
+  "permissions": ["storage", "scripting", "activeTab"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Applier - edit profile / fill page"
+  },
+  "commands": {
+    "fill-page": {
+      "suggested_key": { "default": "Alt+Shift+F" },
+      "description": "Autofill the current application page"
+    }
+  }
+}
