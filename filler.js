@@ -20,7 +20,7 @@
     { key: "workAuth", re: /authoriz|legally.{0,20}work|eligible.{0,20}work|right to work/ },
     { key: "sponsorship", re: /sponsor/ },
     { key: "over18", re: /\b18\b|eighteen/ },
-    { key: "address2", re: /address.?(line)?.?2|\bapt\b|suite|unit.?number/ },
+    { key: "address2", re: /address.?(line)?.?2|\bapt\b|suite|unit.?number|address.?(cont|extra|additional)/ },
     { key: "address1", re: /address.?(line)?.?1|street|\baddress\b/ },
     { key: "city", re: /\bcity\b|\btown\b/ },
     { key: "zip", re: /\bzip\b|postal/ },
@@ -57,6 +57,28 @@
     { key: "disability", re: /disab/ }
   ];
 
+  // The browser's own autocomplete tokens are the most reliable signal there
+  // is, so they are trusted before any guessing from label text.
+  const AUTOCOMPLETE_MAP = {
+    "given-name": "firstName",
+    "family-name": "lastName",
+    "name": "fullName",
+    "email": "email",
+    "tel": "phone",
+    "tel-national": "phone",
+    "street-address": "address1",
+    "address-line1": "address1",
+    "address-line2": "address2",
+    "address-level2": "city",
+    "address-level1": "state",
+    "postal-code": "zip",
+    "country": "country",
+    "country-name": "country",
+    "url": "website"
+  };
+
+  const PLACEHOLDER_TEXT = /^(select|choose|please|pick|--|—|none|start typing|search)/;
+
   const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -78,40 +100,68 @@
     return norm(text);
   }
 
-  // Custom widgets (react-select etc.) often keep the visible label as a
-  // sibling a few levels up rather than associating it properly.
+  // Custom widgets often keep their visible label as a sibling a few levels up
+  // rather than associating it properly. Only trust an ancestor that wraps
+  // this field alone -- otherwise a neighbouring field's label leaks in, which
+  // is how "Address Line 2" used to inherit "Address Line 1".
   function nearbyLabelText(el) {
     let node = el.parentElement;
     for (let i = 0; i < 4 && node; i++, node = node.parentElement) {
-      const lab = node.querySelector("label");
-      if (lab && norm(lab.textContent)) return norm(lab.textContent);
+      const siblings = node.querySelectorAll(
+        'input:not([type="hidden"]), select, textarea, [role="combobox"], button[aria-haspopup]'
+      );
+      if (siblings.length > 1) return "";
+      const lab = node.querySelector("label, legend");
+      if (lab) {
+        const t = norm(lab.textContent);
+        if (t) return t;
+      }
     }
     return "";
   }
 
-  function descriptorFor(el) {
-    let desc = norm(
+  function nameIdText(el) {
+    return norm(
       [
-        el.getAttribute("autocomplete"),
-        labelTextFor(el),
-        el.getAttribute("aria-label"),
-        el.getAttribute("placeholder"),
         el.name,
         el.id,
-        el.getAttribute("data-testid")
+        el.getAttribute("data-testid"),
+        el.getAttribute("data-automation-id"),
+        el.getAttribute("data-qa")
       ].join(" ")
     );
-    if (!desc || /^(off|on)$/.test(desc)) desc = nearbyLabelText(el);
-    return desc;
   }
 
-  function ruleFor(el) {
-    const desc = descriptorFor(el);
-    if (!desc || /\bsearch\b/.test(desc)) return null;
-    const label = labelTextFor(el).replace(/[*:]/g, "").trim();
+  function matchRules(text) {
+    if (!text) return null;
+    const clean = text.replace(/[*:]/g, "").trim();
     for (const rule of TEXT_RULES) {
-      if (rule.re.test(desc)) return rule.key;
-      if (rule.exact && rule.exact.includes(label)) return rule.key;
+      if (rule.re.test(text)) return rule.key;
+      if (rule.exact && rule.exact.includes(clean)) return rule.key;
+    }
+    return null;
+  }
+
+  // Sources are consulted most-trustworthy first, instead of being mashed into
+  // one string where a junk id can outrank a perfectly good <label>.
+  function ruleFor(el) {
+    const ac = norm(el.getAttribute("autocomplete"));
+    if (ac && ac !== "off" && ac !== "on") {
+      const token = ac.split(/\s+/).pop();
+      if (Object.prototype.hasOwnProperty.call(AUTOCOMPLETE_MAP, token)) {
+        return AUTOCOMPLETE_MAP[token];
+      }
+    }
+    for (const source of [
+      labelTextFor(el),
+      norm(el.getAttribute("aria-label")),
+      norm(el.getAttribute("placeholder")),
+      nameIdText(el),
+      nearbyLabelText(el)
+    ]) {
+      if (!source || /\bsearch\b/.test(source)) continue;
+      const key = matchRules(source);
+      if (key) return key;
     }
     return null;
   }
@@ -120,15 +170,31 @@
     return el.getClientRects().length > 0;
   }
 
-  // A text input that is really a dropdown: typing filters a menu of options.
-  function isComboboxInput(el) {
-    if (el.getAttribute("role") === "combobox") return true;
+  function classChain(el) {
+    let s = "";
+    let node = el;
+    for (let i = 0; i < 3 && node; i++, node = node.parentElement) {
+      s += " " + String(node.className || "");
+    }
+    return s;
+  }
+
+  // A field that is really a dropdown: it opens a menu instead of taking text.
+  function isDropdownField(el) {
+    const role = el.getAttribute("role");
+    if (role === "combobox" || role === "listbox") return true;
     const ariaAuto = el.getAttribute("aria-autocomplete");
     if (ariaAuto === "list" || ariaAuto === "both") return true;
-    if (el.getAttribute("aria-haspopup") === "listbox") return true;
-    if (el.closest('[role="combobox"]')) return true;
-    const cls = String(el.className) + " " + String((el.parentElement && el.parentElement.className) || "");
-    return /select__|select2|selectize|autocomplete|combobox|typeahead/i.test(cls);
+    const hasPopup = el.getAttribute("aria-haspopup");
+    if (hasPopup && hasPopup !== "false") return true;
+    if (el.hasAttribute("aria-expanded")) return true;
+    if (el.closest('[role="combobox"],[role="listbox"]')) return true;
+    if (/select__|select2|selectize|autocomplete|combobox|typeahead|react-select|dropdown|picker/i.test(classChain(el))) {
+      return true;
+    }
+    // A read-only text box you can still focus is almost always a picker.
+    if (el.tagName === "INPUT" && el.readOnly && !el.disabled) return true;
+    return false;
   }
 
   // Set value the way React/Vue-controlled inputs expect: through the native
@@ -150,13 +216,15 @@
   function clickLike(el) {
     el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
     el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
     el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
   }
 
-  function pressEscape(el) {
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    el.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", bubbles: true }));
+  function pressKey(el, k) {
+    for (const type of ["keydown", "keyup"]) {
+      el.dispatchEvent(new KeyboardEvent(type, { key: k, bubbles: true, cancelable: true }));
+    }
   }
 
   function fillInput(el, value) {
@@ -172,7 +240,8 @@
       candidates.find((c) => textOf(c) === w) ||
       candidates.find((c) => textOf(c).startsWith(w)) ||
       candidates.find((c) => textOf(c).includes(w)) ||
-      candidates.find((c) => textOf(c).length > 1 && w.includes(textOf(c)))
+      candidates.find((c) => textOf(c).length > 1 && w.includes(textOf(c))) ||
+      null
     );
   }
 
@@ -186,63 +255,105 @@
     return true;
   }
 
-  // Options rendered by dropdown widgets (often in a portal at document root).
-  function visibleMenuOptions() {
-    const sel = '[role="option"], [role="listbox"] li, .select2-results__option, .select__option';
-    return Array.from(document.querySelectorAll(sel)).filter(
+  const OPTION_SELECTOR =
+    '[role="option"], [role="listbox"] li, [role="menuitem"], .select2-results__option, .select__option, li[data-value]';
+
+  function allOptions() {
+    return Array.from(document.querySelectorAll(OPTION_SELECTOR)).filter(
       (o) => isVisible(o) && norm(o.textContent)
     );
   }
 
-  async function waitForMenuOptions(timeout = 1500) {
+  // Prefer the menu this field actually owns, then whatever appeared as a
+  // result of opening it. `strict` counts only newly-appeared options, which
+  // is what tells us a menu has closed again; the relaxed form also falls back
+  // to anything on screen, which is what finds the menu in the first place.
+  function optionsFor(el, before, strict) {
+    const owned = el.getAttribute("aria-controls") || el.getAttribute("aria-owns");
+    if (owned) {
+      for (const id of owned.split(/\s+/)) {
+        const box = document.getElementById(id);
+        if (box && isVisible(box)) {
+          const opts = Array.from(box.querySelectorAll(OPTION_SELECTOR)).filter((o) => isVisible(o));
+          if (opts.length) return opts;
+        }
+      }
+    }
+    const now = allOptions();
+    const fresh = now.filter((o) => !before.has(o));
+    if (fresh.length || strict) return fresh;
+    return now;
+  }
+
+  async function waitForOptions(el, before, timeout = 1200) {
     const start = Date.now();
     while (Date.now() - start < timeout) {
-      const opts = visibleMenuOptions();
-      if (opts.length > 0) return opts;
-      await sleep(120);
+      const opts = optionsFor(el, before, false);
+      if (opts.length) return opts;
+      await sleep(100);
     }
     return [];
   }
 
-  // Type into a combobox input, wait for its suggestion menu, click the match.
-  async function fillComboboxInput(el, value) {
-    el.focus();
-    clickLike(el);
-    setNativeValue(el, value, ["input"]);
-    const options = await waitForMenuOptions();
-    const pick = bestMatch(options, value, (o) => norm(o.textContent));
-    if (pick) {
-      clickLike(pick);
-      await sleep(120);
-      return true;
-    }
-    // No menu appeared (or no match): leave the typed text as a plain value.
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    pressEscape(el);
-    el.blur();
-    return true;
+  function committed(el) {
+    const text = el.tagName === "INPUT" ? norm(el.value) : norm(el.textContent);
+    return Boolean(text) && !PLACEHOLDER_TEXT.test(text);
   }
 
-  // Workday-style dropdowns: a button that opens a listbox.
-  async function fillDropdownButton(btn, profile) {
-    const key = ruleFor(btn);
-    if (!key) return false;
-    const value = profile[key];
-    if (value == null || value === "") return false;
+  // Whether the widget actually took the selection. For a field we typed into,
+  // its own text proves nothing -- we put it there -- so the real signal is the
+  // menu closing in response to the pick.
+  function accepted(el, before, typeable) {
+    if (!typeable) return committed(el);
+    return optionsFor(el, before, true).length === 0 && Boolean(norm(el.value));
+  }
 
-    const current = norm(btn.textContent);
-    if (current && !/select|choose|please|^-+$|^—/.test(current)) return false; // already answered
-    if (current === norm(value)) return false;
+  // One routine for every non-native dropdown: open it, let it filter if it
+  // takes typing, click the matching option, and fall back to the keyboard.
+  async function fillDropdown(el, value) {
+    const typeable = el.tagName === "INPUT" && !el.readOnly;
+    const before = new Set(allOptions());
 
-    clickLike(btn);
-    const options = await waitForMenuOptions();
-    const pick = bestMatch(options, value, (o) => norm(o.textContent));
+    el.focus();
+    clickLike(el);
+
+    if (typeable) {
+      setNativeValue(el, value, ["input"]);
+      pressKey(el, value.slice(-1));
+    }
+
+    let options = await waitForOptions(el, before);
+    let pick = bestMatch(options, value, (o) => norm(o.textContent));
+
+    // Some widgets only render their menu once a key is pressed.
+    if (!pick && typeable) {
+      pressKey(el, "ArrowDown");
+      options = await waitForOptions(el, before, 600);
+      pick = bestMatch(options, value, (o) => norm(o.textContent));
+    }
+
     if (pick) {
       clickLike(pick);
-      await sleep(120);
+      await sleep(150);
+      if (accepted(el, before, typeable)) return true;
+      // The click did not take: try selecting it with the keyboard instead.
+      pressKey(el, "ArrowDown");
+      pressKey(el, "Enter");
+      await sleep(150);
+      if (accepted(el, before, typeable)) return true;
+    }
+
+    if (typeable && el.value) {
+      // No menu matched, but the typed text may still be a valid free answer.
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      pressKey(el, "Escape");
+      el.blur();
       return true;
     }
-    pressEscape(btn);
+
+    pressKey(el, "Escape");
+    el.blur();
+    await sleep(80);
     return false;
   }
 
@@ -306,38 +417,49 @@
     return p;
   }
 
-  function showToast(count) {
+  function flagForReview(el) {
+    const target = el.closest('[role="combobox"]') || el;
+    target.style.outline = "2px solid #d29922";
+    target.style.outlineOffset = "1px";
+  }
+
+  function showToast(count, unresolved) {
     const old = document.getElementById("applier-toast");
     if (old) old.remove();
     const toast = document.createElement("div");
     toast.id = "applier-toast";
-    toast.textContent =
+    let msg =
       count > 0 ? `Applier: filled ${count} field${count === 1 ? "" : "s"}` : "Applier: no matching fields found";
+    if (unresolved > 0) {
+      msg += ` · ${unresolved} dropdown${unresolved === 1 ? "" : "s"} need a manual pick (outlined)`;
+    }
+    toast.textContent = msg;
     toast.style.cssText =
-      "position:fixed;top:16px;right:16px;z-index:2147483647;background:#1a7f37;color:#fff;" +
+      "position:fixed;top:16px;right:16px;z-index:2147483647;background:#1a7f37;color:#fff;max-width:340px;" +
       "padding:10px 16px;border-radius:8px;font:14px/1.4 system-ui,sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.25);";
     if (count === 0) toast.style.background = "#57606a";
+    else if (unresolved > 0) toast.style.background = "#9a6700";
     document.documentElement.appendChild(toast);
-    setTimeout(() => toast.remove(), 3000);
+    setTimeout(() => toast.remove(), 4500);
   }
 
   window.__applierFill = async function () {
     const stored = await chrome.storage.sync.get("profile");
     const profile = derived(stored.profile || {});
     let filled = 0;
+    let unresolved = 0;
 
-    const fields = document.querySelectorAll("input, textarea, select");
     const radioGroups = new Map();
-    const comboboxQueue = [];
+    const dropdownQueue = [];
 
-    for (const el of fields) {
+    for (const el of document.querySelectorAll("input, textarea, select")) {
       const type = (el.type || "").toLowerCase();
       if (["hidden", "password", "file", "submit", "button", "image", "checkbox"].includes(type)) continue;
       const isSelect = el instanceof HTMLSelectElement;
       // Hidden <select>s still get filled: widgets like select2 hide the real
       // select behind a styled control but listen for its change event.
       if (!isVisible(el) && !isSelect) continue;
-      if (el.disabled || el.readOnly) continue;
+      if (el.disabled) continue;
 
       if (type === "radio") {
         const groupKey = el.name || el.closest("fieldset,[role='radiogroup']") || el.parentElement;
@@ -346,6 +468,9 @@
         continue;
       }
 
+      const isDropdown = !isSelect && isDropdownField(el);
+      if (el.readOnly && !isDropdown) continue;
+
       const key = ruleFor(el);
       if (!key) continue;
       const value = profile[key];
@@ -353,8 +478,8 @@
 
       if (isSelect) {
         if (fillSelect(el, value)) filled++;
-      } else if (isComboboxInput(el)) {
-        comboboxQueue.push([el, String(value)]); // handled one at a time below
+      } else if (isDropdown) {
+        dropdownQueue.push([el, String(value)]);
       } else {
         if (el.value && el.value.trim() !== "") continue; // never overwrite what's already there
         if (fillInput(el, String(value))) filled++;
@@ -365,23 +490,32 @@
       if (fillRadioGroup(group, profile)) filled++;
     }
 
-    // Custom dropdowns are interacted with sequentially, since opening one
-    // menu closes another.
-    for (const [el, value] of comboboxQueue) {
-      if (el.value && el.value.trim() !== "") continue;
-      if (await fillComboboxInput(el, value)) filled++;
+    // Dropdowns rendered as buttons or wrappers rather than form controls.
+    const widgets = Array.from(
+      document.querySelectorAll('button[aria-haspopup], [role="combobox"]:not(input):not(select):not(textarea)')
+    ).filter((b) => isVisible(b) && !b.disabled && !b.querySelector("input, select, textarea"));
+
+    for (const widget of widgets) {
+      const key = ruleFor(widget);
+      if (!key) continue;
+      const value = profile[key];
+      if (value == null || value === "") continue;
+      dropdownQueue.push([widget, String(value)]);
     }
 
-    const dropdownButtons = document.querySelectorAll(
-      'button[aria-haspopup="listbox"], [role="combobox"]:not(input):not(select):not(textarea)'
-    );
-    for (const btn of dropdownButtons) {
-      if (!isVisible(btn) || btn.disabled) continue;
-      if (btn.querySelector("input, select, textarea")) continue; // wrapper of a combobox input already handled
-      if (await fillDropdownButton(btn, profile)) filled++;
+    // Custom dropdowns are driven one at a time, since opening one menu
+    // closes another.
+    for (const [el, value] of dropdownQueue) {
+      if (committed(el)) continue; // already answered
+      if (await fillDropdown(el, value)) {
+        filled++;
+      } else {
+        flagForReview(el);
+        unresolved++;
+      }
     }
 
-    if (filled > 0 || window === window.top) showToast(filled);
+    if (filled > 0 || unresolved > 0 || window === window.top) showToast(filled, unresolved);
   };
 
   window.__applierFill();

@@ -28,7 +28,8 @@ A green toast tells you how many fields it filled. Then you just review, attach 
 - Dropdowns are matched by option text, so enter values the way forms show them: state as `California` (not `CA`), country as `United States`, degree as `Bachelor of Science`.
 - Yes/No questions (work authorization, sponsorship, 18+) are answered on both dropdowns and radio buttons.
 - The self-identification section is optional — leave anything blank and it won't touch that question.
-- Custom dropdowns are handled too: type-to-search comboboxes (Greenhouse/Ashby style) get the value typed and the matching suggestion clicked, and listbox buttons (Workday style) get opened and the matching option clicked.
+- Custom dropdowns are handled too: type-to-search comboboxes (Greenhouse/Ashby style), listbox buttons and read-only pickers (Workday style), and menus rendered elsewhere on the page. Each one is opened, matched, and confirmed — if clicking the option doesn't take, it falls back to the keyboard.
+- **Any dropdown it can't resolve gets an orange outline**, and the toast tells you how many need a manual pick. So a dropdown it misses is visible rather than silently wrong.
 - **Limitations:** file uploads (resume) must still be done by hand, and custom essay questions are yours to write.
 
 ## Changing the shortcut
