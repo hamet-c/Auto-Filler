@@ -13,6 +13,9 @@
     { key: "phone", re: /phone|mobile|\bcell\b|\btel\b/ },
     { key: "firstName", re: /first.?name|given.?name|\bfname\b/ },
     { key: "lastName", re: /last.?name|family.?name|surname|\blname\b/ },
+    // Must precede fullName: Workday names this field "legalNameSection_middleName",
+    // which would otherwise match legal.?name and receive the full name.
+    { key: "middleName", re: /middle.?name|middle.?initial|\bmiddle\b(?!\s*school)/ },
     { key: "fullName", re: /full.?name|legal.?name|your.?name|complete.?name/, exact: ["name"] },
     { key: "linkedin", re: /linked.?in/ },
     { key: "github", re: /git.?hub/ },
@@ -61,6 +64,7 @@
   // is, so they are trusted before any guessing from label text.
   const AUTOCOMPLETE_MAP = {
     "given-name": "firstName",
+    "additional-name": "middleName",
     "family-name": "lastName",
     "name": "fullName",
     "email": "email",
@@ -164,6 +168,15 @@
       if (key) return key;
     }
     return null;
+  }
+
+  function describeField(el) {
+    return [
+      labelTextFor(el),
+      norm(el.getAttribute("aria-label")),
+      norm(el.getAttribute("placeholder")),
+      nameIdText(el)
+    ].join(" ");
   }
 
   function isVisible(el) {
@@ -541,8 +554,14 @@
 
       const key = ruleFor(el);
       if (!key) continue;
-      const value = profile[key];
+      let value = profile[key];
       if (value == null || value === "") continue;
+
+      // "Middle Initial" boxes want one letter, not the whole name. Setting
+      // .value programmatically ignores maxlength, so trim it ourselves.
+      if (key === "middleName" && (el.maxLength === 1 || /initial/.test(describeField(el)))) {
+        value = String(value).trim().charAt(0);
+      }
 
       if (isSelect) {
         if (fillSelect(el, value)) filled++;
