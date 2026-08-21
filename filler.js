@@ -464,22 +464,23 @@
     return labelTextFor(radio) || norm(radio.value);
   }
 
+  // Returns the profile key it answered, or null.
   function fillRadioGroup(group, profile) {
     const question = questionTextFor(group);
-    if (!question) return false;
+    if (!question) return null;
     const rule = QUESTION_RULES.find((r) => r.re.test(question));
-    if (!rule) return false;
+    if (!rule) return null;
     const want = norm(profile[rule.key]);
-    if (!want) return false;
-    if (group.some((r) => r.checked)) return false;
+    if (!want) return null;
+    if (group.some((r) => r.checked)) return null;
     const pick =
       group.find((r) => radioLabel(r) === want) ||
       group.find((r) => radioLabel(r).startsWith(want)) ||
       group.find((r) => radioLabel(r).includes(want));
-    if (!pick) return false;
+    if (!pick) return null;
     pick.click();
     pick.dispatchEvent(new Event("change", { bubbles: true }));
-    return true;
+    return rule.key;
   }
 
   function derived(profile) {
@@ -523,15 +524,15 @@
     setTimeout(() => toast.remove(), 4500);
   }
 
-  window.__applierFill = async function () {
-    const stored = await chrome.storage.sync.get("profile");
-    const profile = derived(stored.profile || {});
-    let filled = 0;
-    let unresolved = 0;
-
+  // One sweep over every ordinary field. Deliberately re-queries the DOM each
+  // time so it can be run again after the page re-renders: a framework that
+  // rebuilds a section replaces its inputs with brand new nodes, and any
+  // reference captured earlier now points at a detached element.
+  //
+  // Safe to repeat -- fields that already hold a value are left alone, so a
+  // second sweep only fills what is genuinely still empty.
+  function sweepFields(profile, dropdownQueue, written, placed) {
     const radioGroups = new Map();
-    const dropdownQueue = [];
-    const written = [];
 
     for (const el of document.querySelectorAll("input, textarea, select")) {
       const type = (el.type || "").toLowerCase();
@@ -564,23 +565,26 @@
       }
 
       if (isSelect) {
-        if (fillSelect(el, value)) filled++;
+        if (fillSelect(el, value)) placed.add(key);
       } else if (isDropdown) {
-        dropdownQueue.push([el, String(value)]);
+        dropdownQueue.push([el, key, String(value)]);
       } else {
         if (el.value && el.value.trim() !== "") continue; // never overwrite what's already there
         if (fillInput(el, String(value))) {
           written.push([el, String(value)]);
-          filled++;
+          placed.add(key);
         }
       }
     }
 
     for (const group of radioGroups.values()) {
-      if (fillRadioGroup(group, profile)) filled++;
+      const key = fillRadioGroup(group, profile);
+      if (key) placed.add(key);
     }
+  }
 
-    // Dropdowns rendered as buttons or wrappers rather than form controls.
+  // Dropdowns rendered as buttons or wrappers rather than form controls.
+  function collectWidgets(profile, dropdownQueue) {
     const widgets = Array.from(
       document.querySelectorAll('button[aria-haspopup], [role="combobox"]:not(input):not(select):not(textarea)')
     ).filter((b) => isVisible(b) && !b.disabled && !b.querySelector("input, select, textarea"));
@@ -590,24 +594,52 @@
       if (!key) continue;
       const value = profile[key];
       if (value == null || value === "") continue;
-      dropdownQueue.push([widget, String(value)]);
+      dropdownQueue.push([widget, key, String(value)]);
     }
+  }
 
-    // Custom dropdowns are driven one at a time, since opening one menu
-    // closes another.
-    for (const [el, value] of dropdownQueue) {
-      if (committed(el)) continue; // already answered
-      if (await fillDropdown(el, value)) {
-        filled++;
-      } else {
-        flagForReview(el);
-        unresolved++;
+  window.__applierFill = async function () {
+    const stored = await chrome.storage.sync.get("profile");
+    const profile = derived(stored.profile || {});
+    const placed = new Set();
+    const written = [];
+    const attempted = new WeakSet();
+    let unresolved = 0;
+
+    // Custom dropdowns are driven one at a time, since opening one menu closes
+    // another. Anything already attempted is left alone on later rounds.
+    const runDropdowns = async (queue, flag) => {
+      for (const [el, key, value] of queue) {
+        if (attempted.has(el) || committed(el)) continue;
+        attempted.add(el);
+        if (await fillDropdown(el, value)) {
+          placed.add(key);
+        } else if (flag) {
+          flagForReview(el);
+          unresolved++;
+        }
       }
+    };
+
+    const dropdownQueue = [];
+    sweepFields(profile, dropdownQueue, written, placed);
+    collectWidgets(profile, dropdownQueue);
+    await runDropdowns(dropdownQueue, true);
+
+    // Committing a dropdown often makes the page rebuild the section around it
+    // -- picking a country rewrites the whole address block -- which discards
+    // fields that were already filled. Sweeping again refills whatever went
+    // missing, including the replacement nodes that the rebuild created.
+    if (dropdownQueue.length) {
+      await sleep(350);
+      const repairQueue = [];
+      sweepFields(profile, repairQueue, written, placed);
+      collectWidgets(profile, repairQueue);
+      await runDropdowns(repairQueue, false);
     }
 
-    // A strictly controlled component can re-render and wipe the value back
-    // out. Give the page a moment to settle, then retype anything that did not
-    // survive, one character at a time.
+    // Last resort for a field that took the value but whose framework threw it
+    // away: retype it one character at a time, exactly as a person would.
     await sleep(250);
     for (const [el, value] of written) {
       if (el.isConnected && el.value !== value) {
@@ -615,7 +647,7 @@
       }
     }
 
-    if (filled > 0 || unresolved > 0 || window === window.top) showToast(filled, unresolved);
+    if (placed.size > 0 || unresolved > 0 || window === window.top) showToast(placed.size, unresolved);
   };
 
   window.__applierFill();
