@@ -197,20 +197,73 @@
     return false;
   }
 
-  // Set value the way React/Vue-controlled inputs expect: through the native
-  // setter, then fire the events frameworks listen for.
-  function setNativeValue(el, value, events = ["input", "change", "blur"]) {
+  function nativeSetter(el) {
     const proto =
       el instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
         : el instanceof HTMLSelectElement
           ? HTMLSelectElement.prototype
           : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
-    setter.call(el, value);
-    for (const type of events) {
-      el.dispatchEvent(new Event(type, { bubbles: true }));
+    return Object.getOwnPropertyDescriptor(proto, "value").set;
+  }
+
+  // React stores each field's last value in a private tracker. Writing through
+  // the native setter bypasses it, so React compares "new value vs new value",
+  // concludes nothing changed, and never updates its form state -- the box
+  // looks filled but the form still considers it empty on submit. Rewinding
+  // the tracker to the old value makes React see a real change.
+  function rewindTracker(el, previous) {
+    const tracker = el._valueTracker;
+    if (tracker && typeof tracker.setValue === "function") tracker.setValue(previous);
+  }
+
+  // Leaving a field is what marks it "touched", and that is what validation
+  // libraries (Formik, react-hook-form, Angular) wait for before they accept a
+  // value. React 17+ listens for focusout rather than blur, so both must fire
+  // -- using the real blur() when we can, since it emits both for free.
+  function leaveField(el) {
+    if (document.activeElement === el) {
+      el.blur();
+      return;
     }
+    el.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
+    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+  }
+
+  // Set value the way controlled inputs expect: through the native setter,
+  // with the event sequence a real keystroke would produce.
+  function setNativeValue(el, value, { change = true, blur = true } = {}) {
+    const previous = el.value;
+    const last = String(value).slice(-1);
+    pressKeyDown(el, last);
+    nativeSetter(el).call(el, value);
+    rewindTracker(el, previous);
+    el.dispatchEvent(
+      new InputEvent("input", { bubbles: true, inputType: "insertText", data: String(value) })
+    );
+    pressKeyUp(el, last);
+    if (change) el.dispatchEvent(new Event("change", { bubbles: true }));
+    if (blur) leaveField(el);
+  }
+
+  // Fallback for fields that reject a single bulk write: type it character by
+  // character, exactly as a person would.
+  async function typeSlowly(el, value) {
+    el.focus({ preventScroll: true });
+    const setter = nativeSetter(el);
+    setter.call(el, "");
+    rewindTracker(el, value);
+    for (const ch of String(value)) {
+      const previous = el.value;
+      pressKeyDown(el, ch);
+      setter.call(el, previous + ch);
+      rewindTracker(el, previous);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ch }));
+      pressKeyUp(el, ch);
+      await sleep(8);
+    }
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    leaveField(el);
   }
 
   function clickLike(el) {
@@ -221,14 +274,28 @@
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
   }
 
+  function pressKeyDown(el, k) {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+  }
+
+  function pressKeyUp(el, k) {
+    el.dispatchEvent(new KeyboardEvent("keyup", { key: k, bubbles: true, cancelable: true }));
+  }
+
   function pressKey(el, k) {
-    for (const type of ["keydown", "keyup"]) {
-      el.dispatchEvent(new KeyboardEvent(type, { key: k, bubbles: true, cancelable: true }));
-    }
+    pressKeyDown(el, k);
+    pressKeyUp(el, k);
   }
 
   function fillInput(el, value) {
     if (el.type === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    // Focus first so the field goes through the same focus/blur cycle as a
+    // real edit; forms that validate on "touched" depend on seeing both.
+    try {
+      el.focus({ preventScroll: true });
+    } catch (e) {
+      /* not focusable; the value write below still applies */
+    }
     setNativeValue(el, value);
     return true;
   }
@@ -251,7 +318,7 @@
       bestMatch(options, value, (o) => norm(o.textContent)) ||
       bestMatch(options, value, (o) => norm(o.value));
     if (!match || el.value === match.value) return false;
-    setNativeValue(el, match.value, ["input", "change"]);
+    setNativeValue(el, match.value, { blur: false });
     return true;
   }
 
@@ -318,7 +385,7 @@
     clickLike(el);
 
     if (typeable) {
-      setNativeValue(el, value, ["input"]);
+      setNativeValue(el, value, { change: false, blur: false });
       pressKey(el, value.slice(-1));
     }
 
@@ -451,6 +518,7 @@
 
     const radioGroups = new Map();
     const dropdownQueue = [];
+    const written = [];
 
     for (const el of document.querySelectorAll("input, textarea, select")) {
       const type = (el.type || "").toLowerCase();
@@ -482,7 +550,10 @@
         dropdownQueue.push([el, String(value)]);
       } else {
         if (el.value && el.value.trim() !== "") continue; // never overwrite what's already there
-        if (fillInput(el, String(value))) filled++;
+        if (fillInput(el, String(value))) {
+          written.push([el, String(value)]);
+          filled++;
+        }
       }
     }
 
@@ -512,6 +583,16 @@
       } else {
         flagForReview(el);
         unresolved++;
+      }
+    }
+
+    // A strictly controlled component can re-render and wipe the value back
+    // out. Give the page a moment to settle, then retype anything that did not
+    // survive, one character at a time.
+    await sleep(250);
+    for (const [el, value] of written) {
+      if (el.isConnected && el.value !== value) {
+        await typeSlowly(el, value);
       }
     }
 
