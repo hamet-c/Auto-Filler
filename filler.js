@@ -1,9 +1,9 @@
 // Applier fill engine. Injected on demand; safe to inject repeatedly.
 (() => {
-  if (window.__applierFill) {
-    window.__applierFill();
-    return;
-  }
+  // Deliberately no "already loaded, reuse it" shortcut here. A tab that ran an
+  // earlier build still holds that build's function, and calling it would keep
+  // applying stale logic after the extension is updated -- so every injection
+  // installs this copy.
 
   // Rules are checked in order; the first match wins, so specific patterns
   // (e.g. "linkedin") must come before generic ones (e.g. "website/url").
@@ -230,15 +230,41 @@
     if (tracker && typeof tracker.setValue === "function") tracker.setValue(previous);
   }
 
-  // Leaving a field is what marks it "touched", and that is what validation
-  // libraries (Formik, react-hook-form, Angular) wait for before they accept a
-  // value. React 17+ listens for focusout rather than blur, so both must fire
-  // -- using the real blur() when we can, since it emits both for free.
-  function leaveField(el) {
-    if (document.activeElement === el) {
-      el.blur();
-      return;
+  // Entering and leaving a field is what marks it "touched", and that is what
+  // validation libraries (Formik, react-hook-form, Angular) wait for before
+  // they accept a value. React 17+ listens for focusin/focusout rather than
+  // focus/blur, so both of each pair must fire.
+  //
+  // The real focus()/blur() are preferred, since they emit both events and
+  // move :focus for free -- but Chrome silently drops focus events while the
+  // window itself is not focused, which is exactly the state while the
+  // extension popup is open. A field filled that way shows the text yet stays
+  // "untouched", and the form reports it missing until it is clicked by hand.
+  // So each call watches whether the real one produced an event, and sends the
+  // pair itself when it did not.
+  function enterField(el) {
+    if (document.activeElement === el) return;
+    let fired = false;
+    const spy = () => (fired = true);
+    el.addEventListener("focus", spy);
+    try {
+      el.focus({ preventScroll: true });
+    } catch (e) {
+      /* not focusable; the synthetic events below still apply */
     }
+    el.removeEventListener("focus", spy);
+    if (fired) return;
+    el.dispatchEvent(new FocusEvent("focus", { bubbles: false }));
+    el.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+  }
+
+  function leaveField(el) {
+    let fired = false;
+    const spy = () => (fired = true);
+    el.addEventListener("blur", spy);
+    if (document.activeElement === el) el.blur();
+    el.removeEventListener("blur", spy);
+    if (fired) return;
     el.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
     el.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
   }
@@ -262,7 +288,7 @@
   // Fallback for fields that reject a single bulk write: type it character by
   // character, exactly as a person would.
   async function typeSlowly(el, value) {
-    el.focus({ preventScroll: true });
+    enterField(el);
     const setter = nativeSetter(el);
     setter.call(el, "");
     rewindTracker(el, value);
@@ -304,11 +330,7 @@
     if (el.type === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
     // Focus first so the field goes through the same focus/blur cycle as a
     // real edit; forms that validate on "touched" depend on seeing both.
-    try {
-      el.focus({ preventScroll: true });
-    } catch (e) {
-      /* not focusable; the value write below still applies */
-    }
+    enterField(el);
     setNativeValue(el, value);
     return true;
   }
@@ -331,7 +353,12 @@
       bestMatch(options, value, (o) => norm(o.textContent)) ||
       bestMatch(options, value, (o) => norm(o.value));
     if (!match || el.value === match.value) return false;
+    // A hidden select (select2 and friends) cannot take focus; only give a
+    // visible one the touched cycle.
+    const visible = isVisible(el);
+    if (visible) enterField(el);
     setNativeValue(el, match.value, { blur: false });
+    if (visible) leaveField(el);
     return true;
   }
 
@@ -394,7 +421,7 @@
     const typeable = el.tagName === "INPUT" && !el.readOnly;
     const before = new Set(allOptions());
 
-    el.focus();
+    enterField(el);
     clickLike(el);
 
     if (typeable) {
@@ -427,12 +454,12 @@
       // No menu matched, but the typed text may still be a valid free answer.
       el.dispatchEvent(new Event("change", { bubbles: true }));
       pressKey(el, "Escape");
-      el.blur();
+      leaveField(el);
       return true;
     }
 
     pressKey(el, "Escape");
-    el.blur();
+    leaveField(el);
     await sleep(80);
     return false;
   }
@@ -598,8 +625,20 @@
     }
   }
 
-  window.__applierFill = async function () {
+  // The popup holds window focus while it is open, and it may still be closing
+  // when this runs. Real focus events are better than synthetic ones, so give
+  // focus a moment to come back before touching anything. Only the top frame
+  // can tell: an embedded application form (Greenhouse in an iframe) reports
+  // no focus until one of its own fields has it.
+  async function waitForWindowFocus(timeout = 400) {
+    if (window !== window.top) return;
+    const start = Date.now();
+    while (!document.hasFocus() && Date.now() - start < timeout) await sleep(50);
+  }
+
+  const runFill = async function () {
     const stored = await chrome.storage.sync.get("profile");
+    await waitForWindowFocus();
     const profile = derived(stored.profile || {});
     const placed = new Set();
     const written = [];
@@ -635,7 +674,9 @@
       const repairQueue = [];
       sweepFields(profile, repairQueue, written, placed);
       collectWidgets(profile, repairQueue);
-      await runDropdowns(repairQueue, false);
+      // Only elements the first round never touched reach this point, so an
+      // unresolved one here still deserves to be flagged.
+      await runDropdowns(repairQueue, true);
     }
 
     // Last resort for a field that took the value but whose framework threw it
@@ -648,6 +689,19 @@
     }
 
     if (placed.size > 0 || unresolved > 0 || window === window.top) showToast(placed.size, unresolved);
+  };
+
+  // A full pass takes a few seconds, since every custom dropdown has to be
+  // opened and given time to settle. Ignore a second trigger while one is
+  // still running -- two passes would race for the same menus.
+  window.__applierFill = async function () {
+    if (window.__applierBusy) return;
+    window.__applierBusy = true;
+    try {
+      await runFill();
+    } finally {
+      window.__applierBusy = false;
+    }
   };
 
   window.__applierFill();

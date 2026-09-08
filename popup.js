@@ -24,16 +24,15 @@ document.getElementById("save").addEventListener("click", save);
 document.getElementById("fill").addEventListener("click", async () => {
   await save();
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.id) return;
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId: tab.id, allFrames: true },
-      files: ["filler.js"]
-    });
-    window.close();
-  } catch (e) {
+  if (!tab || !tab.id || (tab.url && !/^(https?|file):/i.test(tab.url))) {
     status.textContent = "Can't fill this page";
+    return;
   }
+  // Ask the background to run the fill and close first. While this popup is
+  // open it holds window focus, and Chrome drops the focus/blur events the
+  // page's form needs before it accepts a value; closing hands focus back.
+  await chrome.runtime.sendMessage({ type: "fill", tabId: tab.id });
+  window.close();
 });
 
 // Save automatically when a field loses focus, so closing the popup never loses data.
