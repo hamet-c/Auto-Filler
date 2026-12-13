@@ -493,7 +493,24 @@
   // menu closing in response to the pick.
   function accepted(el, before, typeable) {
     if (!typeable) return committed(el);
-    return optionsFor(el, before, true).length === 0 && Boolean(norm(el.value));
+    if (optionsFor(el, before, true).length > 0) return false;
+    return Boolean(norm(el.value)) || Boolean(shownChoice(el));
+  }
+
+  // The answer a searchable menu displays beside its search box. react-select
+  // (Greenhouse) empties the box on a pick and shows the choice in its own
+  // element, so the box being empty does not mean nothing was picked. Only
+  // the field's own wrapper is read -- climbing as far as its label would
+  // mistake the question for an answer.
+  function shownChoice(el) {
+    let node = el.parentElement;
+    for (let i = 0; i < 3 && node; i++, node = node.parentElement) {
+      if (node.querySelector("label, legend")) break;
+      if (node.querySelectorAll('input:not([type="hidden"]), select, textarea').length > 1) break;
+      const text = norm(node.textContent);
+      if (text) return PLACEHOLDER_TEXT.test(text) ? "" : text;
+    }
+    return "";
   }
 
   // One routine for every non-native dropdown: open it, let it filter if it
@@ -533,10 +550,13 @@
 
     if (typeable && el.value) {
       // No menu matched, but the typed text may still be a valid free answer.
+      // A pick-only menu (react-select) discards it on leaving, so only call it
+      // answered if the text is still there afterwards.
       el.dispatchEvent(new Event("change", { bubbles: true }));
       pressKey(el, "Escape");
       leaveField(el);
-      return true;
+      await sleep(100);
+      return Boolean(norm(el.value)) || Boolean(shownChoice(el));
     }
 
     pressKey(el, "Escape");
