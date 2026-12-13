@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Applier - Application Autofill",
-  "version": "1.0.0",
+  "version": "1.5.2",
   "description": "Fill job and internship applications with your saved info in one keystroke.",
   "permissions": ["storage", "scripting", "activeTab"],
   "host_permissions": ["<all_urls>"],
