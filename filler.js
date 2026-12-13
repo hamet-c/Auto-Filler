@@ -10,6 +10,15 @@
   const TEXT_RULES = [
     { key: "schoolEmail", re: /(school|university|college|student|academic).{0,12}e-?mail|e-?mail.{0,12}(school|university|college|student|academic)/ },
     { key: "email", re: /e-?mail/ },
+    // Must precede phone: "Phone Extension" would otherwise receive the whole
+    // number. No profile value exists for this key, so the field is left alone.
+    // "ext" is matched as its own token (also in ids like "phone_ext") so words
+    // like "text"/"external" don't trip it.
+    { key: "phoneExtension", re: /extension|(^|[^a-z])ext([^a-z]|$)/ },
+    // Same idea for the pickers that sit beside a phone box (Workday's "Phone
+    // Device Type" and "Country Phone Code"): they are about the phone, but
+    // the number itself is never one of their options.
+    { key: "phoneDetail", re: /phone.{0,12}(type|code)|(country|device).{0,12}phone|(dial|calling).?code/ },
     { key: "phone", re: /phone|mobile|\bcell\b|\btel\b/ },
     { key: "firstName", re: /first.?name|given.?name|\bfname\b/ },
     { key: "lastName", re: /last.?name|family.?name|surname|\blname\b/ },
@@ -29,11 +38,13 @@
     { key: "zip", re: /\bzip\b|postal/ },
     { key: "country", re: /country|nationality/ },
     { key: "state", re: /\bstate\b|province|region/ },
-    { key: "school", re: /school|university|college|institution|alma.?mater/ },
+    // The specific education fields come before "school": labels such as
+    // "University GPA" or "College Major" name the school only as context.
     { key: "major", re: /major|field.?of.?study|discipline|concentration/ },
-    { key: "degree", re: /degree|qualification/ },
     { key: "gpa", re: /\bgpa\b|grade.?point/ },
+    { key: "degree", re: /degree|qualification/ },
     { key: "gradYear", re: /grad(uation)?.?year|year.?of.?grad|class.?of|end.?year/ },
+    { key: "school", re: /school|university|college|institution|alma.?mater/ },
     { key: "gradDate", re: /graduat/ },
     { key: "pronouns", re: /pronoun/ },
     { key: "gender", re: /gender|\bsex\b/ },
@@ -44,7 +55,43 @@
     { key: "hearAbout", re: /hear.?about|how.?did.?you.?(hear|find)|referral.?source/ },
     { key: "salary", re: /salary|compensation|desired.?pay/ },
     { key: "availableDate", re: /start.?date|date.?available|available.?to.?start|earliest.?start/ },
-    { key: "location", re: /location|based/ }
+    { key: "location", re: /location|where.{0,30}based|\bbased in\b/ }
+  ];
+
+  // Keys whose labels are naturally long questions ("Will you now or in the
+  // future require sponsorship...?"). Every other key is a short field name,
+  // so a long label that happens to mention one -- "Describe a project you
+  // built using GitHub" -- is an essay prompt, not that field.
+  const QUESTION_KEYS = new Set([
+    "workAuth", "sponsorship", "over18", "hearAbout", "salary", "availableDate",
+    "gender", "hispanic", "race", "veteran", "disability", "pronouns"
+  ]);
+  const MAX_FIELD_LABEL_WORDS = 10;
+
+  // Values that are typed, never picked from a list. A menu that matches one of
+  // these keys is about the field (its type, its format), not asking for it.
+  const TEXT_ONLY_KEYS = new Set([
+    "phone", "email", "schoolEmail", "firstName", "middleName", "lastName", "fullName",
+    "linkedin", "github", "website", "address1", "address2", "zip"
+  ]);
+
+  // Dropdowns label states and countries either way round, so the profile's
+  // "California" has to find "CA" and vice versa.
+  const STATES = {
+    alabama: "al", alaska: "ak", arizona: "az", arkansas: "ar", california: "ca", colorado: "co",
+    connecticut: "ct", delaware: "de", "district of columbia": "dc", florida: "fl", georgia: "ga",
+    hawaii: "hi", idaho: "id", illinois: "il", indiana: "in", iowa: "ia", kansas: "ks", kentucky: "ky",
+    louisiana: "la", maine: "me", maryland: "md", massachusetts: "ma", michigan: "mi", minnesota: "mn",
+    mississippi: "ms", missouri: "mo", montana: "mt", nebraska: "ne", nevada: "nv",
+    "new hampshire": "nh", "new jersey": "nj", "new mexico": "nm", "new york": "ny",
+    "north carolina": "nc", "north dakota": "nd", ohio: "oh", oklahoma: "ok", oregon: "or",
+    pennsylvania: "pa", "puerto rico": "pr", "rhode island": "ri", "south carolina": "sc",
+    "south dakota": "sd", tennessee: "tn", texas: "tx", utah: "ut", vermont: "vt", virginia: "va",
+    washington: "wa", "west virginia": "wv", wisconsin: "wi", wyoming: "wy"
+  };
+  const ALIAS_GROUPS = [
+    ...Object.entries(STATES),
+    ["united states", "united states of america", "usa", "us", "u.s.", "u.s.a."]
   ];
 
   // Question patterns for radio groups / yes-no dropdowns, matched against
@@ -70,6 +117,7 @@
     "email": "email",
     "tel": "phone",
     "tel-national": "phone",
+    "tel-extension": "phoneExtension",
     "street-address": "address1",
     "address-line1": "address1",
     "address-line2": "address2",
@@ -156,6 +204,7 @@
         return AUTOCOMPLETE_MAP[token];
       }
     }
+    const essayBox = el instanceof HTMLTextAreaElement;
     for (const source of [
       labelTextFor(el),
       norm(el.getAttribute("aria-label")),
@@ -165,7 +214,14 @@
     ]) {
       if (!source || /\bsearch\b/.test(source)) continue;
       const key = matchRules(source);
-      if (key) return key;
+      if (!key) continue;
+      // A label long enough to be a whole question only takes the answer to a
+      // question -- never a name or a link. Essay boxes are held to the same
+      // rule, except for a short "Address" label on a multi-line box.
+      if (QUESTION_KEYS.has(key)) return key;
+      if (source.split(" ").length > MAX_FIELD_LABEL_WORDS) return null;
+      if (essayBox && key !== "address1") return null;
+      return key;
     }
     return null;
   }
@@ -335,19 +391,44 @@
     return true;
   }
 
+  // Other spellings of the same answer: "california" -> ["ca"], "us" -> ["united states", ...].
+  function aliasesFor(w) {
+    const group = ALIAS_GROUPS.find((g) => g.includes(w));
+    return group ? group.filter((a) => a !== w) : [];
+  }
+
+  const words = (s) => ` ${s.replace(/[^a-z0-9]+/g, " ").trim()} `;
+
   function bestMatch(candidates, want, textOf) {
     const w = norm(want);
     if (!w) return null;
+    const exact = [w, ...aliasesFor(w)];
+    const wantWords = words(w);
     return (
-      candidates.find((c) => textOf(c) === w) ||
+      candidates.find((c) => exact.includes(textOf(c))) ||
       candidates.find((c) => textOf(c).startsWith(w)) ||
       candidates.find((c) => textOf(c).includes(w)) ||
-      candidates.find((c) => textOf(c).length > 1 && w.includes(textOf(c))) ||
+      // An option that is a shorter form of the answer must appear in it as
+      // whole words: "CA" is not inside "California" just because "ca" is.
+      candidates.find((c) => {
+        const t = words(textOf(c));
+        return t.trim().length > 1 && wantWords.includes(t);
+      }) ||
       null
     );
   }
 
+  // A choice already made -- by hand, or by an earlier fill -- is left alone,
+  // the same as text that is already in a box. The first option showing on
+  // its own is only the browser's default, not a choice.
+  function selectHasChoice(el) {
+    const current = el.options[el.selectedIndex];
+    if (!current || current.value === "" || PLACEHOLDER_TEXT.test(norm(current.textContent))) return false;
+    return el.selectedIndex > 0 || current.defaultSelected;
+  }
+
   function fillSelect(el, value) {
+    if (selectHasChoice(el)) return false;
     const options = Array.from(el.options).filter((o) => o.value !== "");
     const match =
       bestMatch(options, value, (o) => norm(o.textContent)) ||
@@ -474,17 +555,35 @@
     if (roleGroup) {
       const aria = roleGroup.getAttribute("aria-label");
       if (aria) return norm(aria);
+      const labelledBy = roleGroup.getAttribute("aria-labelledby");
+      if (labelledBy) {
+        const text = norm(
+          labelledBy.split(/\s+/).map((id) => document.getElementById(id)?.textContent || "").join(" ")
+        );
+        if (text) return text;
+      }
     }
-    // Fall back to the text of a small common ancestor.
+    // Fall back to the text of a small common ancestor -- minus the answers
+    // themselves. A race question offering "Hispanic or Latino" as an option
+    // must not read as the Hispanic question.
     let node = group[0].parentElement;
     for (let i = 0; i < 4 && node; i++, node = node.parentElement) {
       if (group.every((r) => node.contains(r))) {
-        const text = norm(node.textContent);
+        const text = textWithoutAnswers(node, group);
         if (text.length < 400) return text;
         break;
       }
     }
     return "";
+  }
+
+  function textWithoutAnswers(node, group) {
+    let text = " " + norm(node.textContent) + " ";
+    const answers = group.map(radioLabel).filter(Boolean).sort((a, b) => b.length - a.length);
+    for (const answer of answers) text = text.split(` ${answer} `).join(" ");
+    // Labels can sit flush against each other with no space between them.
+    for (const answer of answers) if (answer.length > 3) text = text.split(answer).join(" ");
+    return norm(text);
   }
 
   function radioLabel(radio) {
@@ -577,11 +676,19 @@
         continue;
       }
 
-      const isDropdown = !isSelect && isDropdownField(el);
+      let isDropdown = !isSelect && isDropdownField(el);
       if (el.readOnly && !isDropdown) continue;
 
       const key = ruleFor(el);
       if (!key) continue;
+
+      if (TEXT_ONLY_KEYS.has(key) && (isSelect || isDropdown)) {
+        // A real menu can't hold a typed value. A text box that merely looks
+        // like a picker (autocomplete classes on an email field) is still
+        // typed into, the ordinary way.
+        if (isSelect || el.readOnly) continue;
+        isDropdown = false;
+      }
       let value = profile[key];
       if (value == null || value === "") continue;
 
@@ -618,7 +725,7 @@
 
     for (const widget of widgets) {
       const key = ruleFor(widget);
-      if (!key) continue;
+      if (!key || TEXT_ONLY_KEYS.has(key)) continue;
       const value = profile[key];
       if (value == null || value === "") continue;
       dropdownQueue.push([widget, key, String(value)]);
@@ -681,9 +788,12 @@
 
     // Last resort for a field that took the value but whose framework threw it
     // away: retype it one character at a time, exactly as a person would.
+    // Only an emptied box qualifies. One that now reads differently was
+    // reformatted, not rejected -- "5551234567" shown as "(555) 123-4567" --
+    // and retyping into a formatter would scramble it.
     await sleep(250);
     for (const [el, value] of written) {
-      if (el.isConnected && el.value !== value) {
+      if (el.isConnected && el.value.trim() === "") {
         await typeSlowly(el, value);
       }
     }
