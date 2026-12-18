@@ -17,6 +17,7 @@ Click the Applier icon and fill in your info — name, email, phone, address, li
 
 On any application page, either:
 
+- Press the green **⚡ Fill with Applier** button on the page (bottom-right), or
 - Press **Alt+Shift+F**, or
 - Click the Applier icon → **Fill this page**
 
@@ -24,6 +25,8 @@ A green toast tells you how many fields it filled. Then you just review, attach 
 
 ## Good to know
 
+- The on-page button appears only when the page looks like a job application. If it doesn't show up on one, the shortcut and the toolbar icon still work. Its **✕** hides it until you reload the page.
+- After installing or updating the extension, refresh any tabs that were already open so the button can appear in them.
 - It **never overwrites** something already typed into a field.
 - Dropdowns are matched by option text, so enter values the way forms show them: state as `California` (not `CA`), country as `United States`, degree as `Bachelor of Science`.
 - Yes/No questions (work authorization, sponsorship, 18+) are answered on both dropdowns and radio buttons.

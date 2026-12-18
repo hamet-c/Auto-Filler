@@ -107,6 +107,11 @@
     { key: "disability", re: /disab/ }
   ];
 
+  // Answers picked from a fixed set of choices, as opposed to typed ones.
+  const CHOICE_KEYS = new Set(QUESTION_RULES.map((r) => r.key));
+  // In ruleFor's source list, the id/name and nearby-label sources start here.
+  const WEAK_SOURCE_INDEX = 3;
+
   // The browser's own autocomplete tokens are the most reliable signal there
   // is, so they are trusted before any guessing from label text.
   const AUTOCOMPLETE_MAP = {
@@ -205,16 +210,25 @@
       }
     }
     const essayBox = el instanceof HTMLTextAreaElement;
-    for (const source of [
+    const freeText = (essayBox || el instanceof HTMLInputElement) && !isDropdownField(el);
+    const sources = [
       labelTextFor(el),
       norm(el.getAttribute("aria-label")),
       norm(el.getAttribute("placeholder")),
       nameIdText(el),
       nearbyLabelText(el)
-    ]) {
+    ];
+    for (let i = 0; i < sources.length; i++) {
+      const source = sources[i];
       if (!source || /\bsearch\b/.test(source)) continue;
       const key = matchRules(source);
       if (!key) continue;
+      // A picked answer ("No, I do not have a disability") only goes into a
+      // plain text box whose own visible text asks that question. Ids carry
+      // the name of the section they sit in -- Workday's disability form has
+      // "selfIdentifiedDisabilityData--employeeId" -- and a nearby label can
+      // be the section heading, so neither is evidence on its own.
+      if (freeText && CHOICE_KEYS.has(key) && i >= WEAK_SOURCE_INDEX) continue;
       // A label long enough to be a whole question only takes the answer to a
       // question -- never a name or a link. Essay boxes are held to the same
       // rule, except for a short "Address" label on a multi-line box.
@@ -834,5 +848,7 @@
     }
   };
 
-  window.__applierFill();
+  // Returned so executeScript resolves only once the fill is done; the on-page
+  // button stays in its "Filling…" state until then.
+  return window.__applierFill();
 })();
